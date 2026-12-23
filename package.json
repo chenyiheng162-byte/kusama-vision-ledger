@@ -1,0 +1,12 @@
+{
+  "name": "kusama-vision-ledger",
+  "version": "0.1.0",
+  "description": "Kusama Vision bounty payouts, re-checked against Kusama Asset Hub state. No dependencies, no server.",
+  "type": "module",
+  "license": "MIT",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node --test test.mjs"
+  }
+}
