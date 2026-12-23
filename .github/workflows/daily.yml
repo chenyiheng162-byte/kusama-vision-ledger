@@ -1,0 +1,32 @@
+name: daily
+on:
+  schedule: [{ cron: '17 5 * * *' }]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: daily
+jobs:
+  rebuild:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: npm test
+      # A mismatch is published first, and then turns the run red.
+      - run: node build.mjs || echo "failed=1" >> "$GITHUB_ENV"
+      - name: Reports for this month and the last one
+        run: |
+          mkdir -p reports
+          for m in $(date -u -d "$(date -u +%Y-%m-01) -1 day" +%Y-%m) $(date -u +%Y-%m); do
+            node build.mjs --month "$m" > report.tmp && mv report.tmp "reports/$m.md" || echo "failed=1" >> "$GITHUB_ENV"
+          done
+          rm -f report.tmp
+      - run: |
+          git config user.name github-actions
+          git config user.email 41898282+github-actions[bot]@users.noreply.github.com
+          git add ledger.json LEDGER.md index.html reports
+          git diff --cached --quiet || { git commit -m "chore: daily rebuild"; git push; }
+      - if: env.failed == '1'
+        run: echo "A check failed. See LEDGER.md and the log above." && exit 1

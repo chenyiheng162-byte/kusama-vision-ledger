@@ -13,10 +13,10 @@ button,input{font:inherit;padding:6px 12px}input{width:min(420px,100%);box-sizin
 a{color:inherit}.ok{color:light-dark(#12692f,#6fd08c)}.bad{color:light-dark(#a11,#ff8d85);font-weight:600}
 </style></head><body>
 <h1>Kusama Vision ledger</h1>
-<p>Every payout made by the Kusama Vision bounties, with the block it was paid in. Subsquare supplies the list. The amounts are checked against Kusama Asset Hub state: the payee's DOT balance has to rise by exactly the stated amount in that one block.</p>
-<p class="dim" id="when"></p>
+<p>Every payout made by the Kusama Vision bounties, with the block it was paid in. The list itself is read from Kusama Asset Hub, where bounties are numbered in order, so a payout can't go missing without leaving a gap. A payout counts as checked when its on-chain record names the payee and the amount, that amount leaves the child bounty's account, and it arrives with the payee, all in one block.</p>
+<p class="dim" id="when"></p><p class="dim" id="agree"></p>
 <div class="big" id="paid"></div><div class="dim">DOT paid out so far, test payments included</div>
-<h2>Bounties</h2><div class="wrap"><table><thead><tr><th>Bounty</th><th>State</th><th class="n">DOT in its account</th></tr></thead><tbody id="p"></tbody></table></div>
+<h2>Bounties</h2><div class="wrap"><table><thead><tr><th>Bounty</th><th>State</th><th class="n">Child bounties</th><th class="n">DOT in its account</th></tr></thead><tbody id="p"></tbody></table></div>
 <h2>Payouts</h2>
 <p>Run the check yourself. Your browser asks the node below directly, and you can put in your own.</p>
 <p><label>Node <input id="rpc" type="url" spellcheck="false"></label> <button id="go">Check every payout now</button></p>
@@ -136,21 +136,117 @@ async function rpc(url, method, params, tries = 3) {
     } catch (e) { if (t >= tries) throw e; await new Promise((ok) => setTimeout(ok, 500 * t)); }
   }
 }
-// Balance is the first field (u128, little-endian) of the asset account; no entry means zero.
-async function dotBalance(url, pub, block) {
-  const params = [dotAccountKey(pub)];
-  if (block !== undefined) {
-    const hash = await rpc(url, 'chain_getBlockHash', [block]);
-    if (!hash) throw new Error(`no block ${block}`);
-    params.push(hash);
+// ---- The multi-asset bounties pallet
+const u32 = (n) => leBytes(BigInt(n), 4);
+const twox64Concat = (b) => concat(leBytes(xxh64(b, 0n), 8), b);
+const pallet = (item, ...keys) => '0x' + toHex(concat(twox128('MultiAssetBounties'), twox128(item), ...keys.map((k) => twox64Concat(u32(k)))));
+const KEYS = {
+  bountyCount: () => pallet('BountyCount'),
+  bounty: (p) => pallet('Bounties', p),
+  childCount: (p) => pallet('TotalChildBountiesPerParent', p),
+  child: (p, c) => pallet('ChildBounties', p, c),
+  now: () => '0x' + toHex(concat(twox128('Timestamp'), twox128('Now'))),
+};
+// Accounts are derived from the treasury pallet id, a tag and the bounty numbers, so no indexer is needed to know them.
+const subAccount = (tag, ...n) => {
+  const out = new Uint8Array(32);
+  out.set(concat(new TextEncoder().encode('modlpy/trsry' + tag), ...n.map(u32)));
+  return out;
+};
+const bountyAccount = (p) => subAccount('mbt', p);
+const childAccount = (p, c) => subAccount('mcb', p, c);
+
+const decodeNumber = (raw) => (raw === null ? 0 : Number(le(fromHex(raw), 0, fromHex(raw).length)));
+const STATUS = ['funding', 'funded', 'curator unassigned', 'active', 'refunding', 'payout sent'];
+const AWARDED = 5, REFUNDING = 4;
+// ChildBounty { parent: u32, value: u128, metadata: H256, status: enum }
+function decodeChild(raw) {
+  const b = fromHex(raw), status = b[52];
+  if (!(status in STATUS)) throw new Error(`unknown child bounty status ${status}`);
+  const out = { parent: Number(le(b, 0, 4)), value: le(b, 4, 16), status, payee: null };
+  if (status === AWARDED) {
+    // curator (32 bytes), then the beneficiary: version 4 or 5, "this chain", AccountId32 with no network
+    const v = b.subarray(85, 124);
+    if (![4, 5].includes(v[0]) || toHex(v.subarray(1, 7)) !== '000000010100') throw new Error('payee is not a plain account on this chain');
+    out.payee = toHex(v.subarray(7, 39));
   }
-  const raw = await rpc(url, 'state_getStorage', params);
-  return raw === null ? 0n : le(fromHex(raw), 0, 16);
+  return out;
 }
-// What did this account's DOT balance change by, inside this one block?
-async function balanceDelta(url, pub, block) {
-  const [before, after] = await Promise.all([dotBalance(url, pub, block - 1), dotBalance(url, pub, block)]);
-  return after - before;
+// Bounty { asset: VersionedLocatableAsset, value: u128, metadata: H256, status: enum }. Only DOT is accepted.
+function decodeBounty(raw) {
+  const b = fromHex(raw);
+  if (![4, 5].includes(b[0]) || toHex(b.subarray(1, 7)) !== '0000' + toHex(DOT_LOCATION)) throw new Error('bounty asset is not DOT');
+  return { value: le(b, 7, 16) };
+}
+
+// A reader is (key, block) => raw storage or null. Block hashes are cached.
+function reader(url) {
+  const hashes = new Map();
+  return async (key, block) => {
+    if (!hashes.has(block)) hashes.set(block, rpc(url, 'chain_getBlockHash', [block]));
+    const hash = await hashes.get(block);
+    if (!hash) throw new Error(`no block ${block}`);
+    return rpc(url, 'state_getStorage', [key, hash]);
+  };
+}
+const balanceAt = async (read, pub, block) => {
+  const raw = await read(dotAccountKey(pub), block);
+  return raw === null ? 0n : le(fromHex(raw), 0, 16); // balance is the first field; no entry means zero
+};
+// Smallest block in (lo, hi] where test is true. It must be false at lo, true at hi, and change once.
+async function firstBlock(lo, hi, test) {
+  while (hi - lo > 1) { const mid = Math.floor((lo + hi) / 2); if (await test(mid)) hi = mid; else lo = mid; }
+  return hi;
+}
+// Everything about one settled child bounty that can be read at fixed blocks.
+// A payout is proven when its own record names the payee and value, the child bounty's account
+// loses that value, and the payee gains it, all in the one block where the payout was sent.
+async function checkPayout(read, { parent, child, value, payee, settleBlock }) {
+  const key = KEYS.child(parent, child), from = childAccount(parent, child), to = fromHex(payee), v = BigInt(value);
+  const [r0, r1, f0, f1, t0, t1] = await Promise.all([
+    read(key, settleBlock - 1), read(key, settleBlock),
+    balanceAt(read, from, settleBlock - 1), balanceAt(read, from, settleBlock),
+    balanceAt(read, to, settleBlock - 1), balanceAt(read, to, settleBlock),
+  ]);
+  const problems = [];
+  if (r0 === null || decodeChild(r0).status === AWARDED) problems.push('payout was not sent in this block');
+  const rec = r1 === null ? null : decodeChild(r1);
+  if (!rec || rec.status !== AWARDED || rec.payee !== payee || rec.value !== v) problems.push('record names another payee or value');
+  if (f0 - f1 !== v) problems.push(`child bounty account changed by ${fmtDot(f1 - f0)}`);
+  if (t1 - t0 !== v) problems.push(`payee balance changed by ${fmtDot(t1 - t0)}`);
+  return problems;
+}
+
+// Finds every bounty and child bounty from chain state alone.
+// The pallet numbers them in order and keeps the counters, so a payout cannot be skipped without a gap showing.
+async function discover(read, head) {
+  const count = decodeNumber(await read(KEYS.bountyCount(), head));
+  const bounties = await Promise.all(Array.from({ length: count }, async (_, p) => {
+    const created = await firstBlock(0, head, async (b) => decodeNumber(await read(KEYS.bountyCount(), b)) > p);
+    const live = (await read(KEYS.bounty(p), head)) !== null;
+    const removed = live ? null : await firstBlock(created, head, async (b) => (await read(KEYS.bounty(p), b)) === null);
+    const last = live ? head : removed - 1; // counters of a closed bounty are deleted with it
+    decodeBounty(await read(KEYS.bounty(p), last));
+    const children = decodeNumber(await read(KEYS.childCount(p), last));
+    return { index: p, created, removed, last, children };
+  }));
+  const rows = await Promise.all(bounties.flatMap((b) => Array.from({ length: b.children }, (_, c) => findChild(read, head, b, c))));
+  return { bounties, rows };
+}
+async function findChild(read, head, { index: parent, created: start, last }, child) {
+  const key = KEYS.child(parent, child);
+  const created = await firstBlock(start - 1, last, async (b) => decodeNumber(await read(KEYS.childCount(parent), b)) > child);
+  const live = (await read(key, head)) !== null;
+  const removed = live ? null : await firstBlock(created, head, async (b) => (await read(key, b)) === null);
+  const end = live ? head : removed - 1;
+  const rec = decodeChild(await read(key, end));
+  const settled = rec.status === AWARDED || rec.status === REFUNDING;
+  const settleBlock = settled ? await firstBlock(created - 1, end, async (b) => {
+    const raw = b < created ? null : await read(key, b);
+    return raw !== null && decodeChild(raw).status >= REFUNDING;
+  }) : null;
+  const status = rec.status === AWARDED ? (live ? 'awarded' : 'paid') : rec.status === REFUNDING ? 'cancelled' : 'open';
+  return { id: `${parent}/${child}`, parent, child, status, value: rec.value.toString(), payee: rec.payee, created, settleBlock, removed };
 }
 const fmtDot = (v) => {
   const n = BigInt(v), s = n < 0n ? '-' : '', a = n < 0n ? -n : n;
@@ -158,31 +254,34 @@ const fmtDot = (v) => {
   return `${s}${(a / DOT).toLocaleString('en-US')}.${frac}`;
 };
 
-const D = {"generatedAt":"2026-12-23T22:46:59.240Z","rpc":"https://kusama-asset-hub-rpc.polkadot.io","index":"https://kusama-api.subsquare.io/treasury","parents":[{"index":0,"title":"[Small Spender] Set up the Kusama Vision POP Multi-Asset Bounty","state":"Canceled","address":"F3opxRbN5ZbjJNU51X1e4bWBs1qmD2V7ema981mwuDuyUbo","value":"1599182293648242","balance":"0"},{"index":1,"title":"[Small Spender] Set up the Kusama Vision Art and Social Experiments Multi-Asset Bounty","state":"Active","address":"F3opxRbN5ZbjJNU51X1e4bgoiMzres3ga1PJn1G6JzaGKXN","value":"1130629790000000","balance":"930747989648212"},{"index":2,"title":"[Small Spender] Set up the Kusama Vision ZKProofs Multi-Asset Bounty","state":"Active","address":"F3opxRbN5ZbjJNU51X1e4bsRZi9x6hcFVFCURzkEimEZC4T","value":"1356427293648208","balance":"477817019195846"},{"index":3,"title":"Create Cypherpunk Vision Fund multi-asset bounty","state":"Active","address":"F3opxRbN5ZbjJNU51X1e4c43R4K3YYApQV1e5zEP8Xtqkx4","value":"1599200000000000","balance":"1599200000000000"}],"rows":[{"id":"0/0","parent":0,"child":0,"title":"test","status":"cancelled","value":"1000000000","account":"F3opxRbN5ZbjJNU51X1hNuerbNp8p48oRK8a9HcKsyFdymJ","payee":null,"created":"2026-06-16","payBlock":null,"payDate":null,"confirmedDate":null,"check":"n/a"},{"id":"0/1","parent":0,"child":1,"title":"Test child bounty #2","status":"paid","value":"1000000000","account":"F3opxRbN5ZbjJNU51X1hNuerbNpASAmKJiVVsS8Dm8JQVK2","payee":"FfDhYNF9pStknnmRKuipNSgpjeknhin45GKjHejFArjnKZt","created":"2026-06-18","payBlock":18248932,"payDate":"2026-06-23","confirmedDate":"2026-08-29","delta":"1000000000","check":"match"},{"id":"1/0","parent":1,"child":0,"title":"test","status":"paid","value":"100000000000","account":"F3opxRbN5ZbjJNU51X1hNuqUSiyEFthNLYwjoH6UHjuvwf6","payee":"FLuuLvPnmdxnHrsqnHG6uM1NZJ36jP2DMMdMRAa1Ly7dhcP","created":"2026-08-10","payBlock":20097683,"payDate":"2026-08-11","confirmedDate":"2026-10-08","delta":"100000000000","check":"match"},{"id":"1/1","parent":1,"child":1,"title":"Minor Index - first milestone payment","status":"paid","value":"26950000000000","account":"F3opxRbN5ZbjJNU51X1hNuqUSiyFt1KtDxJfXRcNAtxhM2R","payee":"F7YYcdVf4APYZfGDa8x7Qhr7oX4QBR6WdQCFvHeDTXYEWKc","created":"2026-08-17","payBlock":20332859,"payDate":"2026-08-17","confirmedDate":"2026-10-08","delta":"26950000000000","check":"match"},{"id":"1/2","parent":1,"child":2,"title":"New Cryptographic Imaginaries - first milestone payment","status":"paid","value":"26140000000000","account":"F3opxRbN5ZbjJNU51X1hNuqUSiyHW7xQ7MfbFa8G441TkZT","payee":"GWdkg82y1t9sBhXw7iELPe2WYKb5wMJPExeSCrgSapX7pcJ","created":"2026-08-19","payBlock":20417139,"payDate":"2026-08-19","confirmedDate":"2026-10-08","delta":"26140000000000","check":"match"},{"id":"1/3","parent":1,"child":3,"title":"New Cryptographic Imaginaries - first milestone payment","status":"cancelled","value":"26140000000000","account":"F3opxRbN5ZbjJNU51X1hNuqUSiyK8Eauzm2Wyie9wD4DqiY","payee":null,"created":"2026-08-19","payBlock":null,"payDate":null,"confirmedDate":null,"check":"n/a"},{"id":"1/4","parent":1,"child":4,"title":"Minor Index - Milestone #1","status":"paid","value":"49590000000000","account":"F3opxRbN5ZbjJNU51X1hNuqUSiyLkMDRtAPShsA3pN6zNW5","payee":"F7YYcdVf4APYZfGDa8x7Qhr7oX4QBR6WdQCFvHeDTXYEWKc","created":"2026-10-05","payBlock":22226766,"payDate":"2026-10-06","confirmedDate":"2026-10-08","delta":"49590000000000","check":"match"},{"id":"1/5","parent":1,"child":5,"title":"New Cryptographic Imaginaries - second milestone payment and full material costs","status":"paid","value":"44960000000000","account":"F3opxRbN5ZbjJNU51X1hNuqUSiyNNTqwmZkNS1fwhX9kjDn","payee":"GWdkg82y1t9sBhXw7iELPe2WYKb5wMJPExeSCrgSapX7pcJ","created":"2026-10-12","payBlock":22481021,"payDate":"2026-10-12","confirmedDate":"2026-10-12","delta":"44960000000000","check":"match"},{"id":"1/6","parent":1,"child":6,"title":"Bankanga M1 and M2","status":"paid","value":"52141800000000","account":"F3opxRbN5ZbjJNU51X1hNuqUSiyPzaUTey7JAABqagCWs9f","payee":"JHxBUDYsu1dx5P1ykn22pG7Zz5ch6muPd4bzwZvDTg7CCP5","created":"2026-12-14","payBlock":25039209,"payDate":"2026-12-14","confirmedDate":"2026-12-14","delta":"52141800000000","check":"match"},{"id":"2/0","parent":2,"child":0,"title":"(unreadable title)","status":"cancelled","value":"100000000000","account":"F3opxRbN5ZbjJNU51X1hNv26J58KhjFwFnkuTGachWaDnua","payee":null,"created":"2026-08-14","payBlock":null,"payDate":null,"confirmedDate":null,"check":"n/a"},{"id":"2/1","parent":2,"child":1,"title":"0xzk_email_milestone1_test_payment","status":"cancelled","value":"100000000000","account":"F3opxRbN5ZbjJNU51X1hNv26J58MKqtT9C7qBR6WafcywL5","payee":null,"created":"2026-08-18","payBlock":null,"payDate":null,"confirmedDate":null,"check":"n/a"},{"id":"2/2","parent":2,"child":2,"title":"0xzk_email_test_payment2","status":"cancelled","value":"50000000000","account":"F3opxRbN5ZbjJNU51X1hNv26J58NwxWy2bUkuZcQTpfkZgU","payee":null,"created":"2026-08-25","payBlock":null,"payDate":null,"confirmedDate":null,"check":"n/a"},{"id":"2/3","parent":2,"child":3,"title":"0xzkemail5dot","status":"paid","value":"50000000000","account":"F3opxRbN5ZbjJNU51X1hNv26J58Qa59Uuzqgdi8JLyiWvsE","payee":"Erj1fPwFkeZWuMPktAJmE9Gqfw6vvwzQeAJmCCsdeQJcUci","created":"2026-08-26","payBlock":20665697,"payDate":"2026-08-26","confirmedDate":"2026-08-26","delta":"50000000000","check":"match"},{"id":"2/4","parent":2,"child":4,"title":"0xzk_email_test_payment2","status":"paid","value":"420399100000000","account":"F3opxRbN5ZbjJNU51X1hNv26J58SCBmzoQCcMreCE8mH9jL","payee":"Erj1fPwFkeZWuMPktAJmE9Gqfw6vvwzQeAJmCCsdeQJcUci","created":"2026-09-07","payBlock":21218273,"payDate":"2026-09-09","confirmedDate":"2026-10-08","delta":"420399100000000","check":"match"},{"id":"2/5","parent":2,"child":5,"title":"0xZK_EMAIL_MILESTONE_2","status":"paid","value":"293210000000000","account":"F3opxRbN5ZbjJNU51X1hNv26J58TpJQWgoZY61A67Hp3ei4","payee":"Erj1fPwFkeZWuMPktAJmE9Gqfw6vvwzQeAJmCCsdeQJcUci","created":"2026-10-05","payBlock":22427778,"payDate":"2026-10-11","confirmedDate":"2026-10-19","delta":"293210000000000","check":"match"},{"id":"2/6","parent":2,"child":6,"title":"0xAPK_BRIDGE_M1&M2","status":"paid","value":"164951174452362","account":"F3opxRbN5ZbjJNU51X1hNv26J58VSR32aCvTp9fyzSrorJC","payee":"CwzNS1K4WMW3q7KZQNx1uMfPru9MLAUGkCbDHFWLYG77Pk2","created":"2026-11-30","payBlock":24513220,"payDate":"2026-12-01","confirmedDate":"2026-12-10","delta":"164951174452362","check":"match"}]};
+const D = {"generatedAt":"2026-12-23T23:02:30.016Z","head":25428007,"rpc":"https://kusama-asset-hub-rpc.polkadot.io","second":"https://asset-hub-kusama-rpc.n.dwellir.com","nodeProblems":[],"indexNotes":[],"bounties":[{"index":0,"created":16974746,"removed":22760807,"last":22760806,"children":2,"title":"[Small Spender] Set up the Kusama Vision POP Multi-Asset Bounty","state":"closed","address":"F3opxRbN5ZbjJNU51X1e4bWBs1qmD2V7ema981mwuDuyUbo","balance":"0"},{"index":1,"created":16974764,"removed":null,"last":25428007,"children":7,"title":"[Small Spender] Set up the Kusama Vision Art and Social Experiments Multi-Asset Bounty","state":"open","address":"F3opxRbN5ZbjJNU51X1e4bgoiMzres3ga1PJn1G6JzaGKXN","balance":"930747989648212"},{"index":2,"created":16974782,"removed":null,"last":25428007,"children":7,"title":"[Small Spender] Set up the Kusama Vision ZKProofs Multi-Asset Bounty","state":"open","address":"F3opxRbN5ZbjJNU51X1e4bsRZi9x6hcFVFCURzkEimEZC4T","balance":"477817019195846"},{"index":3,"created":24871496,"removed":null,"last":25428007,"children":0,"title":"Create Cypherpunk Vision Fund multi-asset bounty","state":"open","address":"F3opxRbN5ZbjJNU51X1e4c43R4K3YYApQV1e5zEP8Xtqkx4","balance":"1599200000000000"}],"rows":[{"id":"0/0","parent":0,"child":0,"status":"cancelled","value":"1000000000","payee":null,"created":{"block":18005841,"date":"2026-06-16"},"settleBlock":22317636,"removed":22317647,"title":"test","check":"n/a","settled":{"block":22317636,"date":"2026-10-08"},"account":"F3opxRbN5ZbjJNU51X1hNuerbNp8p48oRK8a9HcKsyFdymJ","payeeAddress":null},{"id":"0/1","parent":0,"child":1,"status":"paid","value":"1000000000","payee":"8871579fd0c679ace59d1e62cda57c339ed883de8357a49f2a4dace411478327","created":{"block":18045228,"date":"2026-06-18"},"settleBlock":18248932,"removed":20797405,"title":"Test child bounty #2","check":"match","settled":{"block":18248932,"date":"2026-06-23"},"account":"F3opxRbN5ZbjJNU51X1hNuerbNpASAmKJiVVsS8Dm8JQVK2","payeeAddress":"FfDhYNF9pStknnmRKuipNSgpjeknhin45GKjHejFArjnKZt"},{"id":"1/0","parent":1,"child":0,"status":"paid","value":"100000000000","payee":"7a7b04418633e6d930c28b10a6b85bffec97b0df394bd5ed9a338d72fcc8af4a","created":{"block":20066202,"date":"2026-08-10"},"settleBlock":20097683,"removed":22314783,"title":"test","check":"match","settled":{"block":20097683,"date":"2026-08-11"},"account":"F3opxRbN5ZbjJNU51X1hNuqUSiyEFthNLYwjoH6UHjuvwf6","payeeAddress":"FLuuLvPnmdxnHrsqnHG6uM1NZJ36jP2DMMdMRAa1Ly7dhcP"},{"id":"1/1","parent":1,"child":1,"status":"paid","value":"26950000000000","payee":"7048ee52f1d1190e5f45c6980ef93117ebcaefd45d97804bd06fa3dff4e31514","created":{"block":20332351,"date":"2026-08-17"},"settleBlock":20332859,"removed":22314814,"title":"Minor Index - first milestone payment","check":"match","settled":{"block":20332859,"date":"2026-08-17"},"account":"F3opxRbN5ZbjJNU51X1hNuqUSiyFt1KtDxJfXRcNAtxhM2R","payeeAddress":"F7YYcdVf4APYZfGDa8x7Qhr7oX4QBR6WdQCFvHeDTXYEWKc"},{"id":"1/2","parent":1,"child":2,"status":"paid","value":"26140000000000","payee":"ae215715d95c2c9dd8dcd4289a57dab65b43780ef2e6b71f4622c6afa5a45ae7","created":{"block":20416556,"date":"2026-08-19"},"settleBlock":20417139,"removed":22314822,"title":"New Cryptographic Imaginaries - first milestone payment","check":"match","settled":{"block":20417139,"date":"2026-08-19"},"account":"F3opxRbN5ZbjJNU51X1hNuqUSiyHW7xQ7MfbFa8G441TkZT","payeeAddress":"GWdkg82y1t9sBhXw7iELPe2WYKb5wMJPExeSCrgSapX7pcJ"},{"id":"1/3","parent":1,"child":3,"status":"cancelled","value":"26140000000000","payee":null,"created":{"block":20416714,"date":"2026-08-19"},"settleBlock":22228939,"removed":22314829,"title":"New Cryptographic Imaginaries - first milestone payment","check":"n/a","settled":{"block":22228939,"date":"2026-10-06"},"account":"F3opxRbN5ZbjJNU51X1hNuqUSiyK8Eauzm2Wyie9wD4DqiY","payeeAddress":null},{"id":"1/4","parent":1,"child":4,"status":"paid","value":"49590000000000","payee":"7048ee52f1d1190e5f45c6980ef93117ebcaefd45d97804bd06fa3dff4e31514","created":{"block":22193885,"date":"2026-10-05"},"settleBlock":22226766,"removed":22314843,"title":"Minor Index - Milestone #1","check":"match","settled":{"block":22226766,"date":"2026-10-06"},"account":"F3opxRbN5ZbjJNU51X1hNuqUSiyLkMDRtAPShsA3pN6zNW5","payeeAddress":"F7YYcdVf4APYZfGDa8x7Qhr7oX4QBR6WdQCFvHeDTXYEWKc"},{"id":"1/5","parent":1,"child":5,"status":"paid","value":"44960000000000","payee":"ae215715d95c2c9dd8dcd4289a57dab65b43780ef2e6b71f4622c6afa5a45ae7","created":{"block":22480744,"date":"2026-10-12"},"settleBlock":22481021,"removed":22481102,"title":"New Cryptographic Imaginaries - second milestone payment and full material costs","check":"match","settled":{"block":22481021,"date":"2026-10-12"},"account":"F3opxRbN5ZbjJNU51X1hNuqUSiyNNTqwmZkNS1fwhX9kjDn","payeeAddress":"GWdkg82y1t9sBhXw7iELPe2WYKb5wMJPExeSCrgSapX7pcJ"},{"id":"1/6","parent":1,"child":6,"status":"paid","value":"52141800000000","payee":"fceda638ed0b7813e586eb44785aa536a5fdbdca7bce73f6e205009ddb583002","created":{"block":25038098,"date":"2026-12-14"},"settleBlock":25039209,"removed":25039375,"title":"Bankanga M1 and M2","check":"match","settled":{"block":25039209,"date":"2026-12-14"},"account":"F3opxRbN5ZbjJNU51X1hNuqUSiyPzaUTey7JAABqagCWs9f","payeeAddress":"JHxBUDYsu1dx5P1ykn22pG7Zz5ch6muPd4bzwZvDTg7CCP5"},{"id":"2/0","parent":2,"child":0,"status":"cancelled","value":"100000000000","payee":null,"created":{"block":20226587,"date":"2026-08-14"},"settleBlock":24513276,"removed":24872789,"title":"(unreadable title)","check":"n/a","settled":{"block":24513276,"date":"2026-12-01"},"account":"F3opxRbN5ZbjJNU51X1hNv26J58KhjFwFnkuTGachWaDnua","payeeAddress":null},{"id":"2/1","parent":2,"child":1,"status":"cancelled","value":"100000000000","payee":null,"created":{"block":20372105,"date":"2026-08-18"},"settleBlock":24513288,"removed":24872789,"title":"0xzk_email_milestone1_test_payment","check":"n/a","settled":{"block":24513288,"date":"2026-12-01"},"account":"F3opxRbN5ZbjJNU51X1hNv26J58MKqtT9C7qBR6WafcywL5","payeeAddress":null},{"id":"2/2","parent":2,"child":2,"status":"cancelled","value":"50000000000","payee":null,"created":{"block":20628754,"date":"2026-08-25"},"settleBlock":24513305,"removed":24872789,"title":"0xzk_email_test_payment2","check":"n/a","settled":{"block":24513305,"date":"2026-12-01"},"account":"F3opxRbN5ZbjJNU51X1hNv26J58NwxWy2bUkuZcQTpfkZgU","payeeAddress":null},{"id":"2/3","parent":2,"child":3,"status":"paid","value":"50000000000","payee":"64fb7b94044a9cc575a5213e648b848c8696c4876245d3786df7c99974fb8642","created":{"block":20660027,"date":"2026-08-26"},"settleBlock":20665697,"removed":20679098,"title":"0xzkemail5dot","check":"match","settled":{"block":20665697,"date":"2026-08-26"},"account":"F3opxRbN5ZbjJNU51X1hNv26J58Qa59Uuzqgdi8JLyiWvsE","payeeAddress":"Erj1fPwFkeZWuMPktAJmE9Gqfw6vvwzQeAJmCCsdeQJcUci"},{"id":"2/4","parent":2,"child":4,"status":"paid","value":"420399100000000","payee":"64fb7b94044a9cc575a5213e648b848c8696c4876245d3786df7c99974fb8642","created":{"block":21124407,"date":"2026-09-07"},"settleBlock":21218273,"removed":22314924,"title":"0xzk_email_test_payment2","check":"match","settled":{"block":21218273,"date":"2026-09-09"},"account":"F3opxRbN5ZbjJNU51X1hNv26J58SCBmzoQCcMreCE8mH9jL","payeeAddress":"Erj1fPwFkeZWuMPktAJmE9Gqfw6vvwzQeAJmCCsdeQJcUci"},{"id":"2/5","parent":2,"child":5,"status":"paid","value":"293210000000000","payee":"64fb7b94044a9cc575a5213e648b848c8696c4876245d3786df7c99974fb8642","created":{"block":22209061,"date":"2026-10-05"},"settleBlock":22427778,"removed":22754147,"title":"0xZK_EMAIL_MILESTONE_2","check":"match","settled":{"block":22427778,"date":"2026-10-11"},"account":"F3opxRbN5ZbjJNU51X1hNv26J58TpJQWgoZY61A67Hp3ei4","payeeAddress":"Erj1fPwFkeZWuMPktAJmE9Gqfw6vvwzQeAJmCCsdeQJcUci"},{"id":"2/6","parent":2,"child":6,"status":"paid","value":"164951174452362","payee":"1086f159e38cd0c3a9ddf105888e29ef996871c79c6c0c3a68957bbadd197f72","created":{"block":24462186,"date":"2026-11-30"},"settleBlock":24513220,"removed":24872789,"title":"0xAPK_BRIDGE_M1&M2","check":"match","settled":{"block":24513220,"date":"2026-12-01"},"account":"F3opxRbN5ZbjJNU51X1hNv26J58VSR32aCvTp9fyzSrorJC","payeeAddress":"CwzNS1K4WMW3q7KZQNx1uMfPru9MLAUGkCbDHFWLYG77Pk2"}]};
 const $ = (id) => document.getElementById(id);
 const td = (text, cls) => { const e = document.createElement('td'); e.textContent = text; if (cls) e.className = cls; return e; };
 const row = (cells) => { const e = document.createElement('tr'); e.append(...cells); return e; };
 const link = (text, href) => { const c = td(''), a = document.createElement('a'); a.href = href; a.textContent = text; c.append(a); return c; };
-$('when').textContent = `Built ${D.generatedAt.slice(0, 16).replace('T', ' ')} UTC.`;
+$('when').textContent = `Built ${D.generatedAt.slice(0, 16).replace('T', ' ')} UTC, up to block ${D.head}.`;
+$('agree').textContent = [D.nodeProblems.length ? `The second node disagrees: ${D.nodeProblems.join('; ')}.` : 'A second, independently run node gives the same counts and payouts.', D.indexNotes.length ? `Subsquare: ${D.indexNotes.join('; ')}.` : 'Subsquare lists the same child bounties.'].join(' ');
 $('rpc').value = D.rpc;
 $('paid').textContent = fmtDot(D.rows.filter((r) => r.status === 'paid').reduce((s, r) => s + BigInt(r.value), 0n));
-for (const p of D.parents) $('p').append(row([link(`#${p.index} ${p.title}`, `https://kusama.subsquare.io/treasury/multi-asset-bounties/${p.index}`), td(p.state), td(fmtDot(p.balance), 'n')]));
+for (const p of D.bounties) $('p').append(row([link(`#${p.index} ${p.title}`, `https://kusama.subsquare.io/treasury/multi-asset-bounties/${p.index}`), td(p.state), td(p.children, 'n'), td(fmtDot(p.balance), 'n')]));
 const label = { match: ['matches', 'ok'], mismatch: ['does not match', 'bad'], 'n/a': ['no payment', 'dim'] };
 const checks = D.rows.map((r) => {
   const c = td(...label[r.check]);
-  $('r').append(row([td(r.id), td(r.title), td(r.status), td(fmtDot(r.value), 'n'), td(r.payDate ?? '', 'nw'), td(r.payBlock ?? '', 'n'), td(r.payee ? r.payee.slice(0, 6) + '…' + r.payee.slice(-6) : ''), c]));
-  if (r.payee) c.previousSibling.title = r.payee;
+  $('r').append(row([td(r.id), td(r.title), td(r.status), td(fmtDot(r.value), 'n'), td(r.payee ? r.settled.date : '', 'nw'), td(r.payee ? r.settleBlock : '', 'n'), td(r.payee ? r.payeeAddress.slice(0, 6) + '…' + r.payeeAddress.slice(-6) : ''), c]));
+  if (r.payee) c.previousSibling.title = r.payeeAddress;
   return c;
 });
 $('go').onclick = async () => {
   $('go').disabled = true;
+  const read = reader($('rpc').value);
   let ok = 0, bad = 0, failed = 0;
   for (const [i, r] of D.rows.entries()) {
     if (r.check === 'n/a') continue;
     checks[i].textContent = 'asking…'; checks[i].className = 'dim';
     try {
-      const same = (await balanceDelta($('rpc').value, ss58Decode(r.payee), r.payBlock)) === BigInt(r.value);
+      const problems = await checkPayout(read, r), same = !problems.length;
       [checks[i].textContent, checks[i].className] = label[same ? 'match' : 'mismatch'];
+      checks[i].title = problems.join('; ');
       same ? ok++ : bad++;
     } catch { failed++; checks[i].textContent = 'node did not answer'; checks[i].className = 'bad'; }
     $('msg').textContent = `${ok} match, ${bad} do not match, ${failed} could not be checked.`;

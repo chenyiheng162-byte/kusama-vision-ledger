@@ -13,10 +13,10 @@ button,input{font:inherit;padding:6px 12px}input{width:min(420px,100%);box-sizin
 a{color:inherit}.ok{color:light-dark(#12692f,#6fd08c)}.bad{color:light-dark(#a11,#ff8d85);font-weight:600}
 </style></head><body>
 <h1>Kusama Vision ledger</h1>
-<p>Every payout made by the Kusama Vision bounties, with the block it was paid in. Subsquare supplies the list. The amounts are checked against Kusama Asset Hub state: the payee's DOT balance has to rise by exactly the stated amount in that one block.</p>
-<p class="dim" id="when"></p>
+<p>Every payout made by the Kusama Vision bounties, with the block it was paid in. The list itself is read from Kusama Asset Hub, where bounties are numbered in order, so a payout can't go missing without leaving a gap. A payout counts as checked when its on-chain record names the payee and the amount, that amount leaves the child bounty's account, and it arrives with the payee, all in one block.</p>
+<p class="dim" id="when"></p><p class="dim" id="agree"></p>
 <div class="big" id="paid"></div><div class="dim">DOT paid out so far, test payments included</div>
-<h2>Bounties</h2><div class="wrap"><table><thead><tr><th>Bounty</th><th>State</th><th class="n">DOT in its account</th></tr></thead><tbody id="p"></tbody></table></div>
+<h2>Bounties</h2><div class="wrap"><table><thead><tr><th>Bounty</th><th>State</th><th class="n">Child bounties</th><th class="n">DOT in its account</th></tr></thead><tbody id="p"></tbody></table></div>
 <h2>Payouts</h2>
 <p>Run the check yourself. Your browser asks the node below directly, and you can put in your own.</p>
 <p><label>Node <input id="rpc" type="url" spellcheck="false"></label> <button id="go">Check every payout now</button></p>
@@ -31,26 +31,29 @@ const $ = (id) => document.getElementById(id);
 const td = (text, cls) => { const e = document.createElement('td'); e.textContent = text; if (cls) e.className = cls; return e; };
 const row = (cells) => { const e = document.createElement('tr'); e.append(...cells); return e; };
 const link = (text, href) => { const c = td(''), a = document.createElement('a'); a.href = href; a.textContent = text; c.append(a); return c; };
-$('when').textContent = `Built ${D.generatedAt.slice(0, 16).replace('T', ' ')} UTC.`;
+$('when').textContent = `Built ${D.generatedAt.slice(0, 16).replace('T', ' ')} UTC, up to block ${D.head}.`;
+$('agree').textContent = [D.nodeProblems.length ? `The second node disagrees: ${D.nodeProblems.join('; ')}.` : 'A second, independently run node gives the same counts and payouts.', D.indexNotes.length ? `Subsquare: ${D.indexNotes.join('; ')}.` : 'Subsquare lists the same child bounties.'].join(' ');
 $('rpc').value = D.rpc;
 $('paid').textContent = fmtDot(D.rows.filter((r) => r.status === 'paid').reduce((s, r) => s + BigInt(r.value), 0n));
-for (const p of D.parents) $('p').append(row([link(`#${p.index} ${p.title}`, `https://kusama.subsquare.io/treasury/multi-asset-bounties/${p.index}`), td(p.state), td(fmtDot(p.balance), 'n')]));
+for (const p of D.bounties) $('p').append(row([link(`#${p.index} ${p.title}`, `https://kusama.subsquare.io/treasury/multi-asset-bounties/${p.index}`), td(p.state), td(p.children, 'n'), td(fmtDot(p.balance), 'n')]));
 const label = { match: ['matches', 'ok'], mismatch: ['does not match', 'bad'], 'n/a': ['no payment', 'dim'] };
 const checks = D.rows.map((r) => {
   const c = td(...label[r.check]);
-  $('r').append(row([td(r.id), td(r.title), td(r.status), td(fmtDot(r.value), 'n'), td(r.payDate ?? '', 'nw'), td(r.payBlock ?? '', 'n'), td(r.payee ? r.payee.slice(0, 6) + '…' + r.payee.slice(-6) : ''), c]));
-  if (r.payee) c.previousSibling.title = r.payee;
+  $('r').append(row([td(r.id), td(r.title), td(r.status), td(fmtDot(r.value), 'n'), td(r.payee ? r.settled.date : '', 'nw'), td(r.payee ? r.settleBlock : '', 'n'), td(r.payee ? r.payeeAddress.slice(0, 6) + '…' + r.payeeAddress.slice(-6) : ''), c]));
+  if (r.payee) c.previousSibling.title = r.payeeAddress;
   return c;
 });
 $('go').onclick = async () => {
   $('go').disabled = true;
+  const read = reader($('rpc').value);
   let ok = 0, bad = 0, failed = 0;
   for (const [i, r] of D.rows.entries()) {
     if (r.check === 'n/a') continue;
     checks[i].textContent = 'asking…'; checks[i].className = 'dim';
     try {
-      const same = (await balanceDelta($('rpc').value, ss58Decode(r.payee), r.payBlock)) === BigInt(r.value);
+      const problems = await checkPayout(read, r), same = !problems.length;
       [checks[i].textContent, checks[i].className] = label[same ? 'match' : 'mismatch'];
+      checks[i].title = problems.join('; ');
       same ? ok++ : bad++;
     } catch { failed++; checks[i].textContent = 'node did not answer'; checks[i].className = 'bad'; }
     $('msg').textContent = `${ok} match, ${bad} do not match, ${failed} could not be checked.`;

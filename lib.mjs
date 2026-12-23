@@ -109,21 +109,117 @@ export async function rpc(url, method, params, tries = 3) {
     } catch (e) { if (t >= tries) throw e; await new Promise((ok) => setTimeout(ok, 500 * t)); }
   }
 }
-// Balance is the first field (u128, little-endian) of the asset account; no entry means zero.
-export async function dotBalance(url, pub, block) {
-  const params = [dotAccountKey(pub)];
-  if (block !== undefined) {
-    const hash = await rpc(url, 'chain_getBlockHash', [block]);
-    if (!hash) throw new Error(`no block ${block}`);
-    params.push(hash);
+// ---- The multi-asset bounties pallet
+const u32 = (n) => leBytes(BigInt(n), 4);
+const twox64Concat = (b) => concat(leBytes(xxh64(b, 0n), 8), b);
+const pallet = (item, ...keys) => '0x' + toHex(concat(twox128('MultiAssetBounties'), twox128(item), ...keys.map((k) => twox64Concat(u32(k)))));
+export const KEYS = {
+  bountyCount: () => pallet('BountyCount'),
+  bounty: (p) => pallet('Bounties', p),
+  childCount: (p) => pallet('TotalChildBountiesPerParent', p),
+  child: (p, c) => pallet('ChildBounties', p, c),
+  now: () => '0x' + toHex(concat(twox128('Timestamp'), twox128('Now'))),
+};
+// Accounts are derived from the treasury pallet id, a tag and the bounty numbers, so no indexer is needed to know them.
+const subAccount = (tag, ...n) => {
+  const out = new Uint8Array(32);
+  out.set(concat(new TextEncoder().encode('modlpy/trsry' + tag), ...n.map(u32)));
+  return out;
+};
+export const bountyAccount = (p) => subAccount('mbt', p);
+export const childAccount = (p, c) => subAccount('mcb', p, c);
+
+export const decodeNumber = (raw) => (raw === null ? 0 : Number(le(fromHex(raw), 0, fromHex(raw).length)));
+export const STATUS = ['funding', 'funded', 'curator unassigned', 'active', 'refunding', 'payout sent'];
+const AWARDED = 5, REFUNDING = 4;
+// ChildBounty { parent: u32, value: u128, metadata: H256, status: enum }
+export function decodeChild(raw) {
+  const b = fromHex(raw), status = b[52];
+  if (!(status in STATUS)) throw new Error(`unknown child bounty status ${status}`);
+  const out = { parent: Number(le(b, 0, 4)), value: le(b, 4, 16), status, payee: null };
+  if (status === AWARDED) {
+    // curator (32 bytes), then the beneficiary: version 4 or 5, "this chain", AccountId32 with no network
+    const v = b.subarray(85, 124);
+    if (![4, 5].includes(v[0]) || toHex(v.subarray(1, 7)) !== '000000010100') throw new Error('payee is not a plain account on this chain');
+    out.payee = toHex(v.subarray(7, 39));
   }
-  const raw = await rpc(url, 'state_getStorage', params);
-  return raw === null ? 0n : le(fromHex(raw), 0, 16);
+  return out;
 }
-// What did this account's DOT balance change by, inside this one block?
-export async function balanceDelta(url, pub, block) {
-  const [before, after] = await Promise.all([dotBalance(url, pub, block - 1), dotBalance(url, pub, block)]);
-  return after - before;
+// Bounty { asset: VersionedLocatableAsset, value: u128, metadata: H256, status: enum }. Only DOT is accepted.
+export function decodeBounty(raw) {
+  const b = fromHex(raw);
+  if (![4, 5].includes(b[0]) || toHex(b.subarray(1, 7)) !== '0000' + toHex(DOT_LOCATION)) throw new Error('bounty asset is not DOT');
+  return { value: le(b, 7, 16) };
+}
+
+// A reader is (key, block) => raw storage or null. Block hashes are cached.
+export function reader(url) {
+  const hashes = new Map();
+  return async (key, block) => {
+    if (!hashes.has(block)) hashes.set(block, rpc(url, 'chain_getBlockHash', [block]));
+    const hash = await hashes.get(block);
+    if (!hash) throw new Error(`no block ${block}`);
+    return rpc(url, 'state_getStorage', [key, hash]);
+  };
+}
+export const balanceAt = async (read, pub, block) => {
+  const raw = await read(dotAccountKey(pub), block);
+  return raw === null ? 0n : le(fromHex(raw), 0, 16); // balance is the first field; no entry means zero
+};
+// Smallest block in (lo, hi] where test is true. It must be false at lo, true at hi, and change once.
+export async function firstBlock(lo, hi, test) {
+  while (hi - lo > 1) { const mid = Math.floor((lo + hi) / 2); if (await test(mid)) hi = mid; else lo = mid; }
+  return hi;
+}
+// Everything about one settled child bounty that can be read at fixed blocks.
+// A payout is proven when its own record names the payee and value, the child bounty's account
+// loses that value, and the payee gains it, all in the one block where the payout was sent.
+export async function checkPayout(read, { parent, child, value, payee, settleBlock }) {
+  const key = KEYS.child(parent, child), from = childAccount(parent, child), to = fromHex(payee), v = BigInt(value);
+  const [r0, r1, f0, f1, t0, t1] = await Promise.all([
+    read(key, settleBlock - 1), read(key, settleBlock),
+    balanceAt(read, from, settleBlock - 1), balanceAt(read, from, settleBlock),
+    balanceAt(read, to, settleBlock - 1), balanceAt(read, to, settleBlock),
+  ]);
+  const problems = [];
+  if (r0 === null || decodeChild(r0).status === AWARDED) problems.push('payout was not sent in this block');
+  const rec = r1 === null ? null : decodeChild(r1);
+  if (!rec || rec.status !== AWARDED || rec.payee !== payee || rec.value !== v) problems.push('record names another payee or value');
+  if (f0 - f1 !== v) problems.push(`child bounty account changed by ${fmtDot(f1 - f0)}`);
+  if (t1 - t0 !== v) problems.push(`payee balance changed by ${fmtDot(t1 - t0)}`);
+  return problems;
+}
+
+// Finds every bounty and child bounty from chain state alone.
+// The pallet numbers them in order and keeps the counters, so a payout cannot be skipped without a gap showing.
+export async function discover(read, head) {
+  const count = decodeNumber(await read(KEYS.bountyCount(), head));
+  const bounties = await Promise.all(Array.from({ length: count }, async (_, p) => {
+    const created = await firstBlock(0, head, async (b) => decodeNumber(await read(KEYS.bountyCount(), b)) > p);
+    const live = (await read(KEYS.bounty(p), head)) !== null;
+    const removed = live ? null : await firstBlock(created, head, async (b) => (await read(KEYS.bounty(p), b)) === null);
+    const last = live ? head : removed - 1; // counters of a closed bounty are deleted with it
+    decodeBounty(await read(KEYS.bounty(p), last));
+    const children = decodeNumber(await read(KEYS.childCount(p), last));
+    return { index: p, created, removed, last, children };
+  }));
+  const rows = await Promise.all(bounties.flatMap((b) => Array.from({ length: b.children }, (_, c) => findChild(read, head, b, c))));
+  return { bounties, rows };
+}
+async function findChild(read, head, { index: parent, created: start, last }, child) {
+  const key = KEYS.child(parent, child);
+  const created = await firstBlock(start - 1, last, async (b) => decodeNumber(await read(KEYS.childCount(parent), b)) > child);
+  const live = (await read(key, head)) !== null;
+  const removed = live ? null : await firstBlock(created, head, async (b) => (await read(key, b)) === null);
+  const end = live ? head : removed - 1;
+  const rec = decodeChild(await read(key, end));
+  const settled = rec.status === AWARDED || rec.status === REFUNDING;
+  const settleBlock = settled ? await firstBlock(created - 1, end, async (b) => {
+    const raw = b < created ? null : await read(key, b);
+    return raw !== null && decodeChild(raw).status >= REFUNDING;
+  }) : null;
+  const status = rec.status === AWARDED ? (live ? 'awarded' : 'paid') : rec.status === REFUNDING ? 'cancelled' : 'open';
+  return { id: `${parent}/${child}`, parent, child, status, value: rec.value.toString(), payee: rec.payee, created, settleBlock, removed };
 }
 export const fmtDot = (v) => {
   const n = BigInt(v), s = n < 0n ? '-' : '', a = n < 0n ? -n : n;

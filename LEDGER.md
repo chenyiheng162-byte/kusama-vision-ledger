@@ -1,15 +1,18 @@
 # Kusama Vision ledger
 
-Generated 2026-12-23T22:46:59.240Z from https://kusama-asset-hub-rpc.polkadot.io. All amounts in DOT.
+Generated 2026-12-23T23:02:30.016Z at block 25428007 from https://kusama-asset-hub-rpc.polkadot.io. All amounts in DOT.
 
-Paid out: **107,849.30**. Awarded, not yet confirmed: 0.00. Open: 0.00.
+Paid out: **107,849.30**. Sent, not yet closed: 0.00. Open: 0.00.
 
-| Bounty | State | Balance now |
-|---|---|---:|
-| #0 [Small Spender] Set up the Kusama Vision POP Multi-Asset Bounty | Canceled | 0.00 |
-| #1 [Small Spender] Set up the Kusama Vision Art and Social Experiments Multi-Asset Bounty | Active | 93,074.79 |
-| #2 [Small Spender] Set up the Kusama Vision ZKProofs Multi-Asset Bounty | Active | 47,781.70 |
-| #3 Create Cypherpunk Vision Fund multi-asset bounty | Active | 159,920.00 |
+- Second node (https://asset-hub-kusama-rpc.n.dwellir.com): agrees on every count and payout
+- Subsquare: lists the same child bounties with the same values
+
+| Bounty | State | Child bounties | Balance now |
+|---|---|---:|---:|
+| #0 \[Small Spender\] Set up the Kusama Vision POP Multi-Asset Bounty | closed | 2 | 0.00 |
+| #1 \[Small Spender\] Set up the Kusama Vision Art and Social Experiments Multi-Asset Bounty | open | 7 | 93,074.79 |
+| #2 \[Small Spender\] Set up the Kusama Vision ZKProofs Multi-Asset Bounty | open | 7 | 47,781.70 |
+| #3 Create Cypherpunk Vision Fund multi-asset bounty | open | 0 | 159,920.00 |
 
 | Id | Title | Status | DOT | Paid | Block | Chain check |
 |---|---|---|---:|---|---:|---|
