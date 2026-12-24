@@ -1,6 +1,6 @@
 # Kusama Vision ledger
 
-Generated 2026-12-24T00:20:25.850Z at block 25430273 from https://kusama-asset-hub-rpc.polkadot.io. All amounts in DOT.
+Generated 2026-12-24T12:33:01.087Z at block 25451231 from https://kusama-asset-hub-rpc.polkadot.io. All amounts in DOT.
 
 Paid out: **107,849.30**. Sent, not yet closed: 0.00. Open: 0.00.
 
